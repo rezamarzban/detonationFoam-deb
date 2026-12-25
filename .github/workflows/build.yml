@@ -1,0 +1,78 @@
+name: build-debs
+
+on:
+  workflow_dispatch:
+    inputs:
+      openfoam_apps:
+        description: "minimal (about 1-2 h) or all (several hours)"
+        type: choice
+        options: [minimal, all]
+        default: minimal
+      detonationfoam_ref:
+        description: "detonationFoam branch or tag"
+        default: detonationFoam_V1.2_OF8
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  APPS: ${{ inputs.openfoam_apps || 'minimal' }}
+  REF: ${{ inputs.detonationfoam_ref || 'detonationFoam_V1.2_OF8' }}
+
+jobs:
+  openfoam:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: out/openfoam8_*.deb
+          key: of8-${{ env.APPS }}-${{ hashFiles('scripts/common.sh', 'scripts/*openfoam.sh') }}
+      - name: Build openfoam8 deb
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          docker run --rm -v "$PWD:/work" -e OPENFOAM_APPS="$APPS" -e JOBS="$(nproc)" \
+            ubuntu:20.04 bash /work/scripts/package-openfoam.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openfoam8
+          path: out/openfoam8_*.deb
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: openfoam-logs
+          path: out/*.log
+
+  detonationfoam:
+    needs: openfoam
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: openfoam8
+          path: out
+      - name: Build detonationfoam deb
+        run: |
+          docker run --rm -v "$PWD:/work" -e DETONATIONFOAM_REF="$REF" \
+            ubuntu:20.04 bash /work/scripts/package-detonationfoam.sh
+      - name: Test both debs in a clean container
+        run: docker run --rm -v "$PWD:/work" ubuntu:20.04 bash /work/scripts/test-debs.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: detonationfoam
+          path: |
+            out/detonationfoam_*.deb
+            out/*.log
+            out/smoke
+      - name: Publish release (tags only)
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" out/*.deb --generate-notes
